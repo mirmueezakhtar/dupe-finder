@@ -154,3 +154,24 @@ def test_folder_excludes(tree):
     assert count(["old"]) == 2
     assert count(["b/old/"]) == 3
     assert count(["o*"]) == 2
+
+
+@pytest.mark.parametrize("size", [EDGE - 1, EDGE + 1, EDGE + 5000, 2 * EDGE, 2 * EDGE + 1, 3 * EDGE])
+def test_difference_near_the_end_is_found_for_every_size(tmp_path, size):
+    # regression: files between EDGE and 2*EDGE were only hashed over the first EDGE bytes
+    data = bytearray(os.urandom(size))
+    (tmp_path / "x").write_bytes(bytes(data))
+    data[-20] ^= 0xFF
+    (tmp_path / "y").write_bytes(bytes(data))
+    assert find_duplicates([tmp_path])[0] == []
+    (tmp_path / "z").write_bytes((tmp_path / "x").read_bytes())
+    assert len(find_duplicates([tmp_path])[0]) == 1
+
+
+@pytest.mark.parametrize("size", [EDGE + 1, 3 * EDGE])
+def test_difference_in_the_middle_is_found(tmp_path, size):
+    data = bytearray(os.urandom(size))
+    (tmp_path / "x").write_bytes(bytes(data))
+    data[size // 2] ^= 0xFF
+    (tmp_path / "y").write_bytes(bytes(data))
+    assert find_duplicates([tmp_path])[0] == []

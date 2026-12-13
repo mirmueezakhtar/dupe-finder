@@ -106,65 +106,89 @@ def _dir_excluded(rel: str, name: str, patterns: list[str]) -> bool:
 
 
 def walk(roots: list[Path], opts: Options, stats: ScanStats) -> Iterable[FileEntry]:
+    """Yield regular files under the roots. Uses os.scandir and plain strings,
+    since pathlib is several times slower on trees with many small files."""
     seen_paths: set[str] = set()
     for idx, root in enumerate(roots):
         root = Path(root)
         try:
-            root_dev = root.stat().st_dev
+            root_st = root.stat()
         except OSError as e:
             stats.errors.append(f"{root}: {e.strerror or e}")
             continue
         if root.is_file():
-            items = [(root.parent, [], [root.name])]
-        else:
-            items = os.walk(root, followlinks=opts.follow_links,
-                            onerror=lambda e: stats.errors.append(f"{e.filename}: {e.strerror}"))
-        for dirpath, dirnames, filenames in items:
-            dirpath = Path(dirpath)
-            keep = []
-            for d in sorted(dirnames):
-                if d in ALWAYS_SKIP_DIRS or (not opts.hidden and d.startswith(".")):
-                    continue
-                rel = (dirpath / d).relative_to(root).as_posix()
-                if opts.exclude and _dir_excluded(rel, d, opts.exclude):
-                    continue
-                if opts.one_filesystem:
-                    try:
-                        if (dirpath / d).stat().st_dev != root_dev:
-                            continue
-                    except OSError:
+            yield from _consider(str(root), root.name, root.name, None, opts, stats, seen_paths, idx)
+            continue
+        # stack of (absolute dir, path relative to the root with "/" separators)
+        stack = [(str(root), "")]
+        while stack:
+            dirpath, reldir = stack.pop()
+            try:
+                with os.scandir(dirpath) as it:
+                    entries = sorted(it, key=lambda e: e.name)
+            except OSError as e:
+                stats.errors.append(f"{dirpath}: {e.strerror or e}")
+                continue
+            subdirs = []
+            for entry in entries:
+                name = entry.name
+                rel = f"{reldir}/{name}" if reldir else name
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=opts.follow_links)
+                except OSError:
+                    is_dir = False
+                if is_dir:
+                    if name in ALWAYS_SKIP_DIRS or (not opts.hidden and name.startswith(".")):
                         continue
-                keep.append(d)
-            dirnames[:] = keep
-            for name in sorted(filenames):
-                p = dirpath / name
-                if not opts.hidden and name.startswith("."):
-                    continue
-                try:
-                    rel = p.relative_to(root).as_posix()
-                except ValueError:
-                    rel = name
-                if opts.include and not _matches(rel, name, opts.include):
-                    continue
-                if opts.exclude and _matches(rel, name, opts.exclude):
-                    continue
-                try:
-                    st = p.stat() if opts.follow_links else p.lstat()
-                except OSError as e:
-                    stats.errors.append(f"{p}: {e.strerror or e}")
-                    continue
-                if not stat.S_ISREG(st.st_mode):
-                    continue  # symlinks (when not following), devices, fifos
-                key = os.path.normcase(os.path.abspath(p))
-                if key in seen_paths:  # overlapping roots
-                    continue
-                seen_paths.add(key)
-                if st.st_size < opts.min_size or (opts.max_size is not None and st.st_size > opts.max_size):
-                    stats.skipped += 1
-                    continue
-                stats.files += 1
-                stats.bytes += st.st_size
-                yield FileEntry(p, st.st_size, st.st_mtime, st.st_dev, st.st_ino, idx)
+                    if opts.exclude and _dir_excluded(rel, name, opts.exclude):
+                        continue
+                    if opts.one_filesystem:
+                        try:
+                            if entry.stat(follow_symlinks=opts.follow_links).st_dev != root_st.st_dev:
+                                continue
+                        except OSError:
+                            continue
+                    subdirs.append((entry.path, rel))
+                else:
+                    yield from _consider(entry.path, name, rel, entry, opts, stats, seen_paths, idx)
+            # reversed so that folders come out in name order
+            stack.extend(reversed(subdirs))
+
+
+def _consider(path: str, name: str, rel: str, entry, opts: Options, stats: ScanStats,
+              seen_paths: set[str], idx: int) -> Iterable[FileEntry]:
+    if not opts.hidden and name.startswith("."):
+        return
+    if opts.include and not _matches(rel, name, opts.include):
+        return
+    if opts.exclude and _matches(rel, name, opts.exclude):
+        return
+    try:
+        if entry is not None:
+            st = entry.stat(follow_symlinks=opts.follow_links)
+        else:
+            st = os.stat(path) if opts.follow_links else os.lstat(path)
+    except OSError as e:
+        stats.errors.append(f"{path}: {e.strerror or e}")
+        return
+    if not stat.S_ISREG(st.st_mode):
+        return  # symlinks (when not following), devices, fifos
+    if entry is not None and not opts.follow_links and st.st_ino == 0:
+        # Windows DirEntry.stat() leaves the inode at 0; ask again for the real one
+        try:
+            st = os.lstat(path)
+        except OSError:
+            pass
+    key = os.path.normcase(os.path.abspath(path))
+    if key in seen_paths:  # overlapping roots
+        return
+    seen_paths.add(key)
+    if st.st_size < opts.min_size or (opts.max_size is not None and st.st_size > opts.max_size):
+        stats.skipped += 1
+        return
+    stats.files += 1
+    stats.bytes += st.st_size
+    yield FileEntry(Path(path), st.st_size, st.st_mtime, st.st_dev, st.st_ino, idx)
 
 
 def _hasher(algorithm: str):
@@ -177,14 +201,18 @@ def partial_hash(entry: FileEntry, algorithm: str, stats: ScanStats) -> str | No
     h = _hasher(algorithm)
     try:
         with open(entry.path, "rb") as f:
-            head = f.read(EDGE)
-            h.update(head)
-            read = len(head)
-            if entry.size > 2 * EDGE:
+            if entry.size <= 2 * EDGE:
+                # small enough to read whole, and then this hash is final
+                data = f.read()
+                h.update(data)
+                read = len(data)
+            else:
+                head = f.read(EDGE)
                 f.seek(-EDGE, os.SEEK_END)
                 tail = f.read(EDGE)
+                h.update(head)
                 h.update(tail)
-                read += len(tail)
+                read = len(head) + len(tail)
     except OSError as e:
         stats.errors.append(f"{entry.path}: {e.strerror or e}")
         return None
