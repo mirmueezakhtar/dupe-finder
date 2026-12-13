@@ -28,7 +28,7 @@ def dhash(path: Path, size: int = 8) -> int:
     with Image.open(path) as im:
         im = ImageOps.exif_transpose(im)  # phone photos store rotation separately
         im = im.convert("L").resize((size + 1, size), Image.Resampling.LANCZOS)
-        px = list(im.getdata())
+        px = im.tobytes()  # one byte per pixel in mode L
     bits = 0
     for row in range(size):
         for col in range(size):
